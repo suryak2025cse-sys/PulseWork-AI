@@ -1,0 +1,213 @@
+name: PulseWorks CI/CD (Jest + Snyk + Docker + Vercel)
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Jest Tests & Build Check
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: |
+            pulse_works_backend/package-lock.json
+            pulse_works_frontend/package-lock.json
+
+      - name: Install backend dependencies
+        working-directory: pulse_works_backend
+        run: npm ci
+
+      - name: Run Jest unit & API tests with coverage
+        working-directory: pulse_works_backend
+        run: npm run test:coverage
+
+      - name: Upload Jest coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-coverage-report
+          path: pulse_works_backend/coverage
+          retention-days: 14
+
+      - name: Install frontend dependencies
+        working-directory: pulse_works_frontend
+        run: npm ci
+
+      - name: Verify frontend Vite build
+        working-directory: pulse_works_frontend
+        env:
+          VITE_API_URL: ${{ secrets.VITE_API_URL || 'http://localhost:5001/api' }}
+        run: npm run build
+
+  snyk:
+    name: Snyk Security Scan
+    needs: test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Snyk scan backend npm dependencies
+        uses: snyk/actions/node@master
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        with:
+          args: --file=pulse_works_backend/package-lock.json --severity-threshold=high
+
+      - name: Snyk scan frontend npm dependencies
+        uses: snyk/actions/node@master
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        with:
+          args: --file=pulse_works_frontend/package-lock.json --severity-threshold=high
+
+      - name: Build backend Docker image for scanning
+        run: docker build -t pulseworks-backend:${{ github.sha }} ./pulse_works_backend
+
+      - name: Snyk container scan (Backend image)
+        uses: snyk/actions/docker@master
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        with:
+          image: pulseworks-backend:${{ github.sha }}
+          args: --file=pulse_works_backend/Dockerfile --severity-threshold=high
+
+      - name: Build frontend Docker image for scanning
+        run: |
+          docker build \
+            --build-arg VITE_API_URL="${{ secrets.VITE_API_URL || 'http://localhost:5001/api' }}" \
+            -t pulseworks-frontend:${{ github.sha }} \
+            ./pulse_works_frontend
+
+      - name: Snyk container scan (Frontend image)
+        uses: snyk/actions/docker@master
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        with:
+          image: pulseworks-frontend:${{ github.sha }}
+          args: --file=pulse_works_frontend/Dockerfile --severity-threshold=high
+
+  docker:
+    name: Docker Build & Push
+    needs: [test, snyk]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Docker Compose configuration
+        run: docker compose config > /dev/null
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set lowercase image owner
+        id: meta
+        run: echo "owner=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Build & push backend Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./pulse_works_backend
+          push: true
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.owner }}/pulseworks-backend:latest
+            ghcr.io/${{ steps.meta.outputs.owner }}/pulseworks-backend:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build & push frontend Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./pulse_works_frontend
+          push: true
+          build-args: |
+            VITE_API_URL=${{ secrets.VITE_API_URL || 'http://localhost:5001/api' }}
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.owner }}/pulseworks-frontend:latest
+            ghcr.io/${{ steps.meta.outputs.owner }}/pulseworks-frontend:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  vercel:
+    name: Deploy Frontend to Vercel
+    needs: [test, snyk]
+    runs-on: ubuntu-latest
+    env:
+      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+      VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+      VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Vercel CLI
+        run: npm install -g vercel@68.6.0
+
+      - name: Pull Vercel preview environment
+        if: github.event_name == 'pull_request'
+        working-directory: pulse_works_frontend
+        run: vercel pull --yes --environment=preview
+
+      - name: Build Vercel preview output
+        if: github.event_name == 'pull_request'
+        working-directory: pulse_works_frontend
+        run: vercel build
+
+      - name: Deploy preview to Vercel
+        if: github.event_name == 'pull_request'
+        id: preview_deploy
+        working-directory: pulse_works_frontend
+        run: echo "url=$(vercel deploy --prebuilt)" >> "$GITHUB_OUTPUT"
+
+      - name: Pull Vercel production environment
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        working-directory: pulse_works_frontend
+        run: vercel pull --yes --environment=production
+
+      - name: Build Vercel production output
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        working-directory: pulse_works_frontend
+        run: vercel build --prod
+
+      - name: Deploy production to Vercel
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        id: prod_deploy
+        working-directory: pulse_works_frontend
+        run: echo "url=$(vercel deploy --prebuilt --prod)" >> "$GITHUB_OUTPUT"

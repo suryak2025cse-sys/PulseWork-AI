@@ -1,0 +1,10 @@
+# Dependencies
+node_modules/
+
+# Test coverage
+coverage/
+
+# Environment variables and local secrets
+.env
+.env.*
+!.env.example
